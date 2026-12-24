@@ -133,7 +133,7 @@ Add `alumna` to your project's `avant.toml`:
 
 ```toml
 [dependencies]
-alumna = { git = "https://github.com/alumna/avant-alumna" }
+alumna = { git = "https://github.com/alumna/backend.git" }
 ```
 
 Fetch dependencies with `avant fetch`, then import from the single `alumna` facade:
@@ -985,7 +985,7 @@ Contributions are welcome. The repository uses a three-tier verification strateg
 Run the fast check script for formatting, examples, and tests:
 
 ```sh
-git clone https://github.com/alumna/avant-alumna
+git clone https://github.com/alumna/backend
 cd avant-alumna
 sh tools/check-examples.sh
 ```
