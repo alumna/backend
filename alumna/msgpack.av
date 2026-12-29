@@ -5,8 +5,13 @@
 
 import alumna.json_codec { CodecError }
 import alumna.types { AnyData, Record, empty_record }
+import std.lz4
 import std.msgpack
 import std.time
+
+pub const ws_envelope_raw = 0
+pub const ws_envelope_lz4 = 1
+pub const ws_lz4_threshold = 256
 
 const max_container_items = 65536
 const max_depth = 64
@@ -276,4 +281,56 @@ pub fn apply_patch_record(target: Record, data: Bytes): Void | CodecError {
     target[pair.0] = pair.1
   }
   nil
+}
+
+// Encodes a Record into a binary envelope: 1-byte tag (`0x00` raw MessagePack,
+// `0x01` LZ4-compressed MessagePack when raw size >= `lz4_threshold` and
+// compression strictly shrinks the payload).
+pub fn encode_envelope(r: Record, lz4_threshold: Int = ws_lz4_threshold): Bytes | CodecError {
+  raw = alumna.msgpack.encode_record(r)?
+  if lz4_threshold >= 0 && raw.size >= lz4_threshold {
+    if comp = lz4.compress(raw) {
+      if comp.size < raw.size {
+        out = Buf.new(comp.size + 1)
+        out.push_byte(ws_envelope_lz4)
+        out.push_bytes(comp)
+        return out.to_bytes()
+      }
+    } else _ { }
+  }
+  out = Buf.new(raw.size + 1)
+  out.push_byte(ws_envelope_raw)
+  out.push_bytes(raw)
+  out.to_bytes()
+}
+
+// Decodes a binary envelope produced by `encode_envelope`, enforcing a strict
+// `max_uncompressed` cap to guard against LZ4 decompression bombs.
+pub fn decode_envelope(data: Bytes, max_uncompressed: Int = 1048576): Record | CodecError {
+  if data.size < 2 {
+    return CodecError { msg: "Malformed binary frame: empty or truncated" }
+  }
+  tag = data[0]
+  body = data.slice(1, data.size)
+  if tag == ws_envelope_raw {
+    if max_uncompressed > 0 && body.size > max_uncompressed {
+      return CodecError { msg: "Payload Too Large" }
+    }
+    return alumna.msgpack.decode_record(body)
+  }
+  if tag == ws_envelope_lz4 {
+    cap = if max_uncompressed > 0 { max_uncompressed } else { 67108864 }
+    raw = switch lz4.decompress(body, max_size: cap) {
+      case bs: Bytes { bs }
+      case err: lz4.Lz4Error {
+        switch err {
+          case too_large { return CodecError { msg: "Payload Too Large" } }
+          case oom { return CodecError { msg: "Payload Too Large" } }
+          else { return CodecError { msg: "Malformed binary frame: invalid LZ4 payload" } }
+        }
+      }
+    }
+    return alumna.msgpack.decode_record(raw)
+  }
+  CodecError { msg: "Malformed binary frame: unknown envelope tag" }
 }

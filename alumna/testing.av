@@ -7,6 +7,7 @@ import alumna.context { Context, HeadersView, ParamsView, Provider, ascii_lower 
 import alumna.engine { Rule }
 import alumna.error { BuildError, ServiceError }
 import alumna.json_codec
+import alumna.msgpack
 import alumna.schema { Method, Schema }
 import alumna.service { Service }
 import alumna.types { AnyData, Record, dig_int, dig_str, empty_record }
@@ -130,6 +131,31 @@ pub class SocketClient {
 
   pub fn send_raw(text: String): String {
     self.target.ws_process_text(self.ws_id, text)
+  }
+
+  pub fn send_raw_binary(data: Bytes): Bytes {
+    self.target.ws_process_binary(self.ws_id, data)
+  }
+
+  pub fn call_binary(
+    method: Method,
+    path: String,
+    id: Int = 1,
+    resource_id: String? = nil,
+    data: Record? = nil,
+    params: Record? = nil
+  ): Record | ServiceError {
+    frame: Record = ["id": id, "method": method.to_s(), "path": path]
+    if rid = resource_id { frame["resource_id"] = rid }
+    if d = data { frame["data"] = d }
+    if p = params { frame["params"] = p }
+    raw = if bs = msgpack.encode_envelope(frame) { bs } else _ { "".bytes }
+    reply = self.send_raw_binary(raw)
+    if r = msgpack.decode_envelope(reply) {
+      return r
+    } else e {
+      return ServiceError.bad_request(e.message())
+    }
   }
 
   pub fn call(

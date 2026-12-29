@@ -8,6 +8,7 @@ import alumna.context { CallHandler, Context, HeadersView, ParamsView, Provider,
 import alumna.engine { CompiledPipelines, Rule, RuleSet, ScopeSpec, compile_pipelines, run_before, run_errors, run_phase }
 import alumna.error { BuildError, ServiceError }
 import alumna.json_codec
+import alumna.msgpack
 import alumna.router { ResolvedRoute, SerializerKind, decode_body, headers_view_from_http, http_verb_for, normalize_path, params_view_from_http, parse_ws_method, resolve_http_method, resolve_route_path, serializer_from_header, write_error_response, write_response }
 import alumna.rules
 import alumna.schema { Method, Schema }
@@ -168,7 +169,7 @@ class WsSessionMap {
   }
 }
 
-fn encode_ws_error(req_id: AnyData, err: ServiceError): String {
+fn build_ws_error_frame(req_id: AnyData, err: ServiceError): Record {
   eobj: Record = ["message": err.msg, "status": err.status]
   if det = err.details {
     eobj["details"] = det
@@ -178,10 +179,10 @@ fn encode_ws_error(req_id: AnyData, err: ServiceError): String {
     case nil { }
     else { frame["id"] = req_id }
   }
-  if s = json_codec.encode_record(frame) { s } else _ { "{\"error\":{\"message\":\"Internal server error\",\"status\":500}}" }
+  frame
 }
 
-fn encode_ws_ok(req_id: AnyData, res: Result): String {
+fn build_ws_ok_frame(req_id: AnyData, res: Result): Record {
   frame = empty_record()
   switch req_id {
     case nil { }
@@ -196,8 +197,29 @@ fn encode_ws_ok(req_id: AnyData, res: Result): String {
     }
     case none { frame["result"] = ["success": true] }
   }
-  if s = json_codec.encode_record(frame) { s } else _ {
+  frame
+}
+
+fn encode_ws_error(req_id: AnyData, err: ServiceError): String {
+  frame = build_ws_error_frame(req_id, err)
+  if s = json_codec.encode_record(frame) { s } else _ { "{\"error\":{\"message\":\"Internal server error\",\"status\":500}}" }
+}
+
+fn encode_ws_reply_text(req_id: AnyData, reply: Record): String {
+  if s = json_codec.encode_record(reply) { s } else _ {
     encode_ws_error(req_id, ServiceError.internal("Failed to encode response"))
+  }
+}
+
+fn encode_ws_reply_binary(req_id: AnyData, reply: Record): Bytes {
+  if bs = msgpack.encode_envelope(reply) { bs } else _ {
+    fallback = build_ws_error_frame(req_id, ServiceError.internal("Failed to encode response"))
+    if bs2 = msgpack.encode_envelope(fallback, lz4_threshold: -1) {
+      bs2
+    } else _ {
+      safe = build_ws_error_frame(nil, ServiceError.internal("Internal server error"))
+      if bs3 = msgpack.encode_envelope(safe, lz4_threshold: -1) { bs3 } else _ { "".bytes }
+    }
   }
 }
 
@@ -442,42 +464,34 @@ pub const class CompiledApp {
     }
   }
 
-  pub fn ws_process_text(ws_id: Int, text: String): String {
-    if self.max_body_size > 0 && text.size > self.max_body_size {
-      return "{\"error\":{\"message\":\"Payload Too Large\",\"status\":413}}"
-    }
-    frame = if r = json_codec.decode_record(text) {
-      r
-    } else _ {
-      return "{\"error\":{\"message\":\"Malformed JSON\",\"status\":400}}"
-    }
+  fn ws_dispatch_frame(ws_id: Int, frame: Record): Record {
     req_id: AnyData = if v = frame.get("id") { v } else { nil }
     method_name = dig_str(frame, "method") ?? ""
     path_raw = dig_str(frame, "path") ?? ""
-    m = parse_ws_method(method_name) ?? return encode_ws_error(req_id, ServiceError.bad_request("Unsupported method: ${method_name}"))
+    m = parse_ws_method(method_name) ?? return build_ws_error_frame(req_id, ServiceError.bad_request("Unsupported method: ${method_name}"))
 
     app = self
     rr = resolve_route_path(path_raw, (p: String): Bool { app.services.has(p) })
     if r = rr {
-      svc = self.services.get(r.service_path) ?? return encode_ws_error(req_id, ServiceError.not_found())
+      svc = self.services.get(r.service_path) ?? return build_ws_error_frame(req_id, ServiceError.not_found())
       rid = r.resource_id
       if rid_v = frame.get("resource_id") {
         switch rid_v {
           case s: String { rid = s }
           case n: Int { rid = "${n}" }
-          else { return encode_ws_error(req_id, ServiceError.bad_request("resource_id must be a string or integer")) }
+          else { return build_ws_error_frame(req_id, ServiceError.bad_request("resource_id must be a string or integer")) }
         }
       }
       if m == :create || m == :find {
         if _ = rid {
-          return encode_ws_error(req_id, ServiceError.bad_request("${m.to_s()} does not accept a resource id"))
+          return build_ws_error_frame(req_id, ServiceError.bad_request("${m.to_s()} does not accept a resource id"))
         }
       }
       data = empty_record()
       if dv = frame.get("data") {
         switch dv {
           case h: Hash(String, AnyData) { data = h }
-          else { return encode_ws_error(req_id, ServiceError.bad_request("data must be an object")) }
+          else { return build_ws_error_frame(req_id, ServiceError.bad_request("data must be an object")) }
         }
       }
       p_hash = Hash(String, String).new()
@@ -493,23 +507,23 @@ pub const class CompiledApp {
                     if f.is_finite() {
                       p_hash[k] = "${f}"
                     } else {
-                      return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a finite scalar"))
+                      return build_ws_error_frame(req_id, ServiceError.bad_request("params.${k} must be a finite scalar"))
                     }
                   }
                   case b: Bool { p_hash[k] = if b { "true" } else { "false" } }
-                  else { return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a scalar")) }
+                  else { return build_ws_error_frame(req_id, ServiceError.bad_request("params.${k} must be a scalar")) }
                 }
               } else {
-                return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a scalar"))
+                return build_ws_error_frame(req_id, ServiceError.bad_request("params.${k} must be a scalar"))
               }
             }
           }
-          else { return encode_ws_error(req_id, ServiceError.bad_request("params must be an object")) }
+          else { return build_ws_error_frame(req_id, ServiceError.bad_request("params must be an object")) }
         }
       }
 
       sd_opt = self.ws_sessions.with (st): WsSessionData? { st.by_ws_id.get(ws_id) }
-      sd = sd_opt ?? return encode_ws_error(req_id, ServiceError.unauthorized("WebSocket session closed"))
+      sd = sd_opt ?? return build_ws_error_frame(req_id, ServiceError.unauthorized("WebSocket session closed"))
       hv = HeadersView.empty()
       if hr = json_codec.decode_record(sd.headers_json) {
         for k in hr.keys() {
@@ -550,11 +564,42 @@ pub const class CompiledApp {
       }
 
       if err = ctx.error {
-        return encode_ws_error(req_id, err)
+        return build_ws_error_frame(req_id, err)
       }
-      return encode_ws_ok(req_id, ctx.result)
+      return build_ws_ok_frame(req_id, ctx.result)
     }
-    encode_ws_error(req_id, ServiceError.not_found())
+    build_ws_error_frame(req_id, ServiceError.not_found())
+  }
+
+  pub fn ws_process_text(ws_id: Int, text: String): String {
+    if self.max_body_size > 0 && text.size > self.max_body_size {
+      return "{\"error\":{\"message\":\"Payload Too Large\",\"status\":413}}"
+    }
+    frame = if r = json_codec.decode_record(text) {
+      r
+    } else _ {
+      return "{\"error\":{\"message\":\"Malformed JSON\",\"status\":400}}"
+    }
+    req_id: AnyData = if v = frame.get("id") { v } else { nil }
+    reply = self.ws_dispatch_frame(ws_id, frame)
+    encode_ws_reply_text(req_id, reply)
+  }
+
+  pub fn ws_process_binary(ws_id: Int, data: Bytes): Bytes {
+    max_cap = if self.max_body_size > 0 { self.max_body_size } else { 1048576 }
+    if data.size > max_cap {
+      return encode_ws_reply_binary(nil, build_ws_error_frame(nil, ServiceError { status: 413, msg: "Payload Too Large", details: nil }))
+    }
+    frame = switch msgpack.decode_envelope(data, max_uncompressed: max_cap) {
+      case r: Record { r }
+      case err: json_codec.CodecError {
+        st = if err.msg == "Payload Too Large" { 413 } else { 400 }
+        return encode_ws_reply_binary(nil, build_ws_error_frame(nil, ServiceError { status: st, msg: err.msg, details: nil }))
+      }
+    }
+    req_id: AnyData = if v = frame.get("id") { v } else { nil }
+    reply = self.ws_dispatch_frame(ws_id, frame)
+    encode_ws_reply_binary(req_id, reply)
   }
 
   pub fn mount_server(srv: http.Server, provider: Provider = :rest): http.Server {
@@ -566,13 +611,14 @@ pub const class CompiledApp {
       _ = app.ws_open_session(conn.id(), ws_push_socket(conn.sender()), req)
     })
     _ = srv.websocket_fallback((conn: http.WsConn, msg: http.WsMessage) {
-      if !msg.is_text {
-        _ = conn.send_text("{\"error\":{\"message\":\"Binary frames are not supported\",\"status\":400}}")
-        return
+      if msg.is_text {
+        txt = msg.text() ?? ""
+        reply = app.ws_process_text(conn.id(), txt)
+        _ = conn.send_text(reply)
+      } else {
+        reply = app.ws_process_binary(conn.id(), msg.body)
+        _ = conn.send_bytes(reply)
       }
-      txt = msg.text() ?? ""
-      reply = app.ws_process_text(conn.id(), txt)
-      _ = conn.send_text(reply)
     })
     _ = srv.websocket_close_fallback((conn: http.WsConn, code: Int, reason: String) {
       _ = code

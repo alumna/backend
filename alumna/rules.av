@@ -817,8 +817,10 @@ pub const class Session {
       ctx.session_id = nil
       hdr = ctx.headers.get("cookie") ?? ""
       sid_opt = cookie_value(hdr, sess.cookie_name)
+      had_cookie = false
       if sid = sid_opt {
         if sid.size > 0 {
+          had_cookie = true
           switch (sess.store.get_fn)(sid) {
             case StoreError {
               return ServiceError.internal("session store error")
@@ -837,7 +839,8 @@ pub const class Session {
         }
       }
       if required {
-        return ServiceError.unauthorized("Invalid or expired session")
+        msg = if had_cookie { "Invalid or expired session" } else { "Missing session" }
+        return ServiceError.unauthorized(msg)
       }
       nil
     }

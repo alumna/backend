@@ -43,6 +43,7 @@ pub const class Connections {
   pub send_bytes_fn: fn(String, Bytes): Bool
   pub send_topic_fn: fn(String, String): Int
   pub close_all_fn: fn()
+  pub send_topic_bytes_fn: fn(String, Bytes): Int
 
   pub fn initialize(
     self.register_fn,
@@ -53,7 +54,8 @@ pub const class Connections {
     self.send_fn,
     self.send_bytes_fn,
     self.send_topic_fn,
-    self.close_all_fn
+    self.close_all_fn,
+    self.send_topic_bytes_fn = (_t: String, _p: Bytes): Int { 0 }
   ) {
   }
 
@@ -69,6 +71,7 @@ pub const class Connections {
   pub fn send(id: String, payload: String): Bool { (self.send_fn)(id, payload) }
   pub fn send_bytes(id: String, payload: Bytes): Bool { (self.send_bytes_fn)(id, payload) }
   pub fn send_topic(topic: String, payload: String): Int { (self.send_topic_fn)(topic, payload) }
+  pub fn send_topic_bytes(topic: String, payload: Bytes): Int { (self.send_topic_bytes_fn)(topic, payload) }
   pub fn close_all { (self.close_all_fn)() }
 }
 
@@ -222,6 +225,25 @@ pub const class MemoryConnections {
     targets.size
   }
 
+  pub fn send_topic_bytes(topic: String, payload: Bytes): Int {
+    // Snapshot PushSockets under one lock acquisition, then fan out lock-free.
+    targets = self.state.with (st): Array(PushSocket) {
+      out: Array(PushSocket) = []
+      if members = st.topics.get(topic) {
+        for id in members {
+          if s = st.sockets.get(id) {
+            out.push(s)
+          }
+        }
+      }
+      out
+    }
+    for s in targets {
+      s.send_bytes(payload)
+    }
+    targets.size
+  }
+
   pub fn close_all {
     targets = self.state.with (st): Array(PushSocket) {
       out: Array(PushSocket) = []
@@ -251,7 +273,8 @@ pub const class MemoryConnections {
       (id: String, p: String): Bool { mc.send(id, p) },
       (id: String, p: Bytes): Bool { mc.send_bytes(id, p) },
       (t: String, p: String): Int { mc.send_topic(t, p) },
-      () { mc.close_all() }
+      () { mc.close_all() },
+      (t: String, p: Bytes): Int { mc.send_topic_bytes(t, p) }
     )
   }
 }
