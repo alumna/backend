@@ -1,0 +1,196 @@
+import alumna
+import alumna.connections { Connections, MemoryConnections, PushSocket }
+import alumna.context { Context, HeadersView }
+import alumna.error { ServiceError }
+import alumna.msgpack
+import alumna.rules { Session, SessionStore }
+import alumna.service { MemoryService }
+import alumna.testing { SocketClient }
+import alumna.types { AnyData, Record, dig_int, dig_record, dig_str, empty_record }
+import std.lz4
+import std.sync
+import std.testing
+import std.time
+
+fn decode_ok(bs: Bytes): Record {
+  switch msgpack.decode_envelope(bs) {
+    case r: Record { r }
+    else { empty_record() }
+  }
+}
+
+fn make_ctx(cookie: String?): Context {
+  hv = HeadersView.empty()
+  if c = cookie {
+    hv.set("cookie", c)
+  }
+  Context.new("/items", :find, headers: hv)
+}
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  // ---- 1. Session.rule missing vs invalid error ----
+  sess = Session.new(SessionStore.memory(), cookie_name: "sid")
+  req_rule = sess.rule(required: true)
+  opt_rule = sess.rule(required: false)
+
+  // Missing cookie header -> "Missing session"
+  c_none = make_ctx(nil)
+  if e = (req_rule)(c_none) {
+    t.check_eq(e.status, 401, "missing cookie status 401")
+    t.check_eq(e.msg, "Missing session", "missing cookie message")
+  } else {
+    t.fail("expected 401 for missing cookie")
+  }
+
+  // Empty cookie value -> "Missing session"
+  c_empty = make_ctx("sid=")
+  if e = (req_rule)(c_empty) {
+    t.check_eq(e.msg, "Missing session", "empty sid cookie message")
+  } else {
+    t.fail("expected 401 for empty sid")
+  }
+
+  // Unrelated cookie -> "Missing session"
+  c_other = make_ctx("other=xyz")
+  if e = (req_rule)(c_other) {
+    t.check_eq(e.msg, "Missing session", "unrelated cookie message")
+  } else {
+    t.fail("expected 401 for unrelated cookie")
+  }
+
+  // Present but unknown/expired cookie -> "Invalid or expired session"
+  c_bad = make_ctx("sid=deadbeef0123")
+  if e = (req_rule)(c_bad) {
+    t.check_eq(e.status, 401, "invalid cookie status 401")
+    t.check_eq(e.msg, "Invalid or expired session", "invalid cookie message")
+  } else {
+    t.fail("expected 401 for invalid cookie")
+  }
+
+  // Optional session passes when missing or invalid
+  t.check_nil((opt_rule)(make_ctx(nil)), "optional session nil when missing")
+  t.check_nil((opt_rule)(make_ctx("sid=deadbeef")), "optional session nil when invalid")
+
+  // Valid session succeeds
+  c_start = make_ctx(nil)
+  sid = sess.start(c_start, ["user_id": "u1"]) else _ { "" }
+  t.check(sid.size > 0, "session started")
+  c_ok = make_ctx("sid=${sid}")
+  t.check_nil((req_rule)(c_ok), "valid session passes")
+  t.check_eq(c_ok.session_id ?? "", sid, "ctx.session_id set")
+
+  // ---- 2. msgpack.encode_envelope & decode_envelope ----
+  small: Record = ["id": 1, "name": "ok"]
+  s_bin = msgpack.encode_envelope(small) else _ { "".bytes }
+  t.check(s_bin.size > 1, "small envelope non-empty")
+  t.check_eq(s_bin[0], msgpack.ws_envelope_raw, "small payload uses raw 0x00 tag")
+  s_dec = msgpack.decode_envelope(s_bin) else _ { [:] }
+  t.check_eq(dig_str(s_dec, "name") ?? "", "ok", "small envelope roundtrips")
+
+  // Large repetitive payload compresses with 0x01 LZ4 tag
+  big_str = repeat_byte(65, 1024)
+  big: Record = ["id": 2, "blob": big_str]
+  b_bin = msgpack.encode_envelope(big) else _ { "".bytes }
+  t.check_eq(b_bin[0], msgpack.ws_envelope_lz4, "large repetitive payload uses LZ4 0x01 tag")
+  t.check(b_bin.size < 200, "LZ4 envelope shrinks repetitive 1KB payload")
+  b_dec = msgpack.decode_envelope(b_bin) else _ { [:] }
+  t.check_eq(dig_str(b_dec, "blob") ?? "", big_str, "LZ4 envelope roundtrips exact 1KB string")
+
+  // Disabled threshold (-1) keeps raw 0x00 even for large payload
+  b_raw = msgpack.encode_envelope(big, lz4_threshold: -1) else _ { "".bytes }
+  t.check_eq(b_raw[0], msgpack.ws_envelope_raw, "threshold -1 forces raw 0x00 tag")
+
+  // Error cases on decode_envelope
+  t.check_err(msgpack.decode_envelope("".bytes), "empty envelope rejected")
+  t.check_err(msgpack.decode_envelope(Buf.new(1, 0).to_bytes()), "1-byte envelope rejected")
+  bad_tag = Buf.new(2)
+  bad_tag.push_byte(2)
+  bad_tag.push_byte(128)
+  t.check_err(msgpack.decode_envelope(bad_tag.to_bytes()), "unknown tag rejected")
+  t.check_err(msgpack.decode_envelope(b_raw, max_uncompressed: 100), "oversized raw envelope rejected")
+  t.check_err(msgpack.decode_envelope(b_bin, max_uncompressed: 100), "oversized LZ4 bomb rejected")
+  bad_lz4 = Buf.new(5)
+  bad_lz4.push_byte(msgpack.ws_envelope_lz4)
+  bad_lz4.push_str("xxxx")
+  t.check_err(msgpack.decode_envelope(bad_lz4.to_bytes()), "corrupt LZ4 payload rejected")
+
+  // ---- 3. Connections.send_topic_bytes ----
+  conns = Connections.memory()
+  got1 = sync.Mutex(Array(Bytes)).new([])
+  got2 = sync.Mutex(Array(Bytes)).new([])
+  conns.register("c1", PushSocket.new((_s: String) { }, (bs: Bytes) { got1.with (a) { a.push(bs) } }, () { }))
+  conns.register("c2", PushSocket.new((_s: String) { }, (bs: Bytes) { got2.with (a) { a.push(bs) } }, () { }))
+  conns.watch("c1", "rides:1")
+  conns.watch("c2", "rides:1")
+  t.check_eq(conns.send_topic_bytes("rides:1", s_bin), 2, "send_topic_bytes fans out to 2")
+  b1 = got1.with (a): Bytes { if a.size > 0 { a[0] } else { "".bytes } }
+  b2 = got2.with (a): Bytes { if a.size > 0 { a[0] } else { "".bytes } }
+  t.check(b1 == s_bin, "watcher 1 received exact binary bytes")
+  t.check(b2 == s_bin, "watcher 2 received exact binary bytes")
+  t.check_eq(conns.send_topic_bytes("empty:topic", s_bin), 0, "send_topic_bytes empty topic -> 0")
+
+  // ---- 4. CompiledApp.ws_process_binary & SocketClient.call_binary ----
+  app = alumna.App.new()
+    .max_body_size(4096)
+    .mount("/items", MemoryService.new().to_service())
+    .compile() else _ { panic("compile failed") }
+
+  ws = SocketClient.open(app)
+  c_res = ws.call_binary(:create, "/items", id: 10, data: ["name": "binary-item", "blob": big_str]) else _ { empty_record() }
+  t.check_eq(dig_int(c_res, "id") ?? 0, 10, "ws binary create id echoed")
+  created = dig_record(c_res, "result") ?? empty_record()
+  item_id = dig_str(created, "id") ?? ""
+  t.check(item_id.size > 0, "ws binary create returned id")
+  t.check_eq(dig_str(created, "blob") ?? "", big_str, "ws binary create preserved 1KB blob")
+
+  // Binary get
+  g_res = ws.call_binary(:get, "/items", id: 11, resource_id: item_id) else _ { empty_record() }
+  g_rec = dig_record(g_res, "result") ?? empty_record()
+  t.check_eq(dig_str(g_rec, "name") ?? "", "binary-item", "ws binary get name")
+
+  // Binary 413 wire size limit
+  huge_wire = Buf.new(5000, 0).to_bytes()
+  r413_bs = ws.send_raw_binary(huge_wire)
+  r413 = decode_ok(r413_bs)
+  e413 = dig_record(r413, "error") ?? empty_record()
+  t.check_eq(dig_int(e413, "status") ?? 0, 413, "ws binary > max_body_size -> 413")
+
+  // Binary LZ4 decompression bomb (> max_body_size uncompressed, tiny on wire) -> 413
+  bomb_rec: Record = ["id": 99, "method": "create", "path": "/items", "data": ["blob": repeat_byte(90, 16384)]]
+  bomb_bs = msgpack.encode_envelope(bomb_rec) else _ { "".bytes }
+  t.check(bomb_bs.size < 4096, "LZ4 bomb is small on the wire")
+  rbomb_bs = ws.send_raw_binary(bomb_bs)
+  rbomb = decode_ok(rbomb_bs)
+  ebomb = dig_record(rbomb, "error") ?? empty_record()
+  t.check_eq(dig_int(ebomb, "status") ?? 0, 413, "ws binary LZ4 bomb rejected with 413")
+
+  // Corrupt LZ4 payload -> 400
+  rcorrupt_bs = ws.send_raw_binary(bad_lz4.to_bytes())
+  rcorrupt = decode_ok(rcorrupt_bs)
+  ecorrupt = dig_record(rcorrupt, "error") ?? empty_record()
+  t.check_eq(dig_int(ecorrupt, "status") ?? 0, 400, "ws binary corrupt LZ4 rejected with 400")
+
+  // Malformed binary frame
+  rmal_bs = ws.send_raw_binary(bad_tag.to_bytes())
+  rmal = decode_ok(rmal_bs)
+  emal = dig_record(rmal, "error") ?? empty_record()
+  t.check_eq(dig_int(emal, "status") ?? 0, 400, "ws binary malformed tag -> 400")
+
+  // max_body_size(0) still enforces 1 MiB default cap on wire frames
+  app_zero = alumna.App.new()
+    .max_body_size(0)
+    .mount("/items", MemoryService.new().to_service())
+    .compile() else _ { panic("compile failed") }
+  ws_zero = SocketClient.open(app_zero, ws_id: 2)
+  over_1m = Buf.new(1048577, 0).to_bytes()
+  rz_bs = ws_zero.send_raw_binary(over_1m)
+  rz = decode_ok(rz_bs)
+  ez = dig_record(rz, "error") ?? empty_record()
+  t.check_eq(dig_int(ez, "status") ?? 0, 413, "ws binary with max_body_size(0) caps at 1 MiB -> 413")
+  ws_zero.close()
+
+  ws.close()
+  t.finish()
+}

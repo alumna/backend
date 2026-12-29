@@ -133,7 +133,7 @@ Add `alumna` to your project's `avant.toml`:
 
 ```toml
 [dependencies]
-alumna = { git = "https://github.com/alumna/avant-alumna" }
+alumna = { git = "https://github.com/alumna/backend.git" }
 ```
 
 Fetch dependencies with `avant fetch`, then import from the single `alumna` facade:
@@ -658,6 +658,7 @@ app = App.new()
 ```
 
 - Use the same `Session` instance for `app.session(sessions)` / `s.session(sessions)` and `sessions.start` / `sessions.rotate` / `sessions.stop` so cookie name (`alumna.sid`), `HttpOnly`, `SameSite`, `Path`, and `Secure` stay consistent.
+- When `required: true`, missing or empty session cookies return `401 "Missing session"`, while present but unknown, expired, or corrupt cookies return `401 "Invalid or expired session"`.
 - Missing cookie -> `401 "Missing session"`; unknown/expired session -> `401 "Unauthorized"`; backing `StoreError` -> `500`. `:internal`, `:local`, and `:options` are skipped by default.
 
 ### JWT
@@ -720,7 +721,7 @@ Send JSON frames targeting any mounted service:
 {"id":"3","method":"create","path":"/posts","data":{"title":"Hi"}}
 ```
 
-Use `Connections` (`MemoryConnections` by default) to push messages to individual sockets (`send`) or pub/sub topics (`watch` / `unwatch` / `send_topic`). Frames exceeding `app.max_body_size(...)` (default `1 MiB`) receive status `413`.
+Use `Connections` (`MemoryConnections` by default) to push messages to individual sockets (`send` / `send_bytes`) or pub/sub topics (`watch` / `unwatch` / `send_topic` / `send_topic_bytes`). Binary WebSocket frames use a 1-byte MessagePack envelope (`0x00` raw MessagePack, `0x01` LZ4-compressed MessagePack when `>= 256` bytes and smaller than raw via `msgpack.encode_envelope` / `msgpack.decode_envelope`). Frames exceeding `app.max_body_size(...)` (default `1 MiB`, applied to both wire size and decompressed LZ4 size) receive status `413`.
 
 ### Graceful Shutdown
 
@@ -857,7 +858,7 @@ Alumna ships a zero-socket testing toolkit (`alumna/testing.av`, re-exported fro
 
 - **Testing rules in isolation:** `run_rule(my_rule, build_ctx("/users", :create, headers: ...))`
 - **Testing HTTP applications:** `client = AppClient.from_app(app)?`, then `client.get(...)`, `client.post(...)`, `client.put(...)`, `client.patch(...)`, `client.delete(...)`, `client.request(...)` (with optional `provider: :local` and `peer:` for testing Unix sockets and trusted proxies).
-- **Testing WebSockets:** `ws = SocketClient.open(compiled)`, then `ws.call("create", "/posts", data: ...)` and `ws.pop_pushed()`.
+- **Testing WebSockets:** `ws = SocketClient.open(compiled)`, then `ws.call(:create, "/posts", data: ...)` (JSON text), `ws.call_binary(:create, "/posts", data: ...)` (binary MessagePack + LZ4), and `ws.pop_pushed()`.
 - **Testing custom adapters:** `run_adapter_suite(t, "MyAdapter", () { my_service(sc) })` verifies CRUD, query operators, unique constraints, `$unset`, and concurrency parity against `MemoryService` and `SqliteService`.
 
 Run the repository's full formatting, example, README, and test suite check:
@@ -985,7 +986,7 @@ Contributions are welcome. The repository uses a three-tier verification strateg
 Run the fast check script for formatting, examples, and tests:
 
 ```sh
-git clone https://github.com/alumna/avant-alumna
+git clone https://github.com/alumna/backend
 cd avant-alumna
 sh tools/check-examples.sh
 ```

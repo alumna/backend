@@ -1,5 +1,20 @@
 # Alumna for Avant Changelog
 
+## 0.5.0 - 2026-12-29
+
+### Added
+
+* **WebSocket binary MessagePack + selective LZ4 framing (`alumna/msgpack.av`, `alumna/app.av`, `alumna/connections.av`, `alumna/testing.av`):**
+  * Added `msgpack.encode_envelope` and `msgpack.decode_envelope` (`0x00` raw MessagePack, `0x01` LZ4-compressed MessagePack when raw size `>= 256` bytes and compression strictly shrinks the payload), enforcing strict `max_uncompressed` limits (`413 Payload Too Large` on oversized wire or LZ4 payloads; `400` on corrupt frames).
+  * Added `CompiledApp.ws_process_binary` and binary WebSocket dispatch in `mount_server` sharing the exact same `ws_dispatch_frame` pipeline as JSON text frames, keeping JSON text frames as default and 100% backward-compatible.
+  * Added `Connections.send_topic_bytes` / `MemoryConnections.send_topic_bytes` for lock-free binary topic fan-out (with a backward-compatible default closure parameter on `Connections.new`).
+  * Added `SocketClient.send_raw_binary` and `SocketClient.call_binary` for in-memory binary WebSocket testing.
+
+### Changed
+
+* **`Session.rule` error distinction (`alumna/rules.av`):** returns `401 "Missing session"` when no session cookie (or an empty cookie) is sent, and `401 "Invalid or expired session"` when a non-empty cookie is present but missing, expired, or corrupt.
+* Updated `README.md` repository URLs to `github.com/alumna/backend`.
+
 ## 0.4.0 - 2026-12-22
 
 ### Added
